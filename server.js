@@ -58,7 +58,7 @@ function getWatchDir() {
 // STATIC FILES
 // =============================
 
-app.use(express.static(__dirname));
+app.use(express.static(path.join(__dirname, "public")));
 
 app.use(express.json({ limit: "1mb" }));
 
@@ -188,6 +188,63 @@ const PUBLIC_TRACKERS = [
 
 const MAGNET_CACHE_MAX = 1000;
 const magnetCache = new Map();
+
+function getAllowedBackendOrigins() {
+    const urls = [
+        process.env.PROWLARR_URL,
+        process.env.PROWLARR_URL_2,
+        process.env.JACKETT_URL,
+        process.env.JACKETT_URL_2
+    ];
+    const origins = new Set();
+    for (const u of urls) {
+        if (!u || typeof u !== "string") continue;
+        try {
+            origins.add(new URL(u.trim()).origin);
+        } catch (_) {}
+    }
+    return origins;
+}
+
+function isPrivateOrLocalHost(hostname) {
+    const h = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+    if (!h) return true;
+    if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local")) return true;
+    if (h === "::1" || h.startsWith("fe80:") || h.startsWith("fc") || h.startsWith("fd")) return true;
+
+    const ipv4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (ipv4) {
+        const a = Number(ipv4[1]);
+        const b = Number(ipv4[2]);
+        if (a === 10 || a === 127 || a === 0) return true;
+        if (a === 169 && b === 254) return true;
+        if (a === 172 && b >= 16 && b <= 31) return true;
+        if (a === 192 && b === 168) return true;
+    }
+    return false;
+}
+
+function isAllowedBackendUrl(targetUrl) {
+    try {
+        const parsed = new URL(targetUrl);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+        const origins = getAllowedBackendOrigins();
+        return origins.has(parsed.origin);
+    } catch (_) {
+        return false;
+    }
+}
+
+function isAllowedRedirectUrl(targetUrl) {
+    try {
+        const parsed = new URL(targetUrl);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+        if (getAllowedBackendOrigins().has(parsed.origin)) return true;
+        return !isPrivateOrLocalHost(parsed.hostname);
+    } catch (_) {
+        return false;
+    }
+}
 
 function getCachedMagnet(url) {
     return magnetCache.get(url) || null;
@@ -334,6 +391,11 @@ async function resolveUrlToMagnet(url, title = "") {
         return { magnet: raw, resolved: false };
     }
 
+    if (!isAllowedBackendUrl(raw)) {
+        console.warn("[magnet] Заблокирован SSRF-запрос к неразрешённому хосту");
+        return { magnet: raw, resolved: false };
+    }
+
     const cached = getCachedMagnet(raw);
     if (cached) {
         return { magnet: cached, resolved: true };
@@ -359,7 +421,12 @@ async function resolveUrlToMagnet(url, title = "") {
                     setCachedMagnet(raw, loc);
                     return { magnet: loc, resolved: true };
                 }
-                currentUrl = new URL(loc, currentUrl).toString();
+                const nextUrl = new URL(loc, currentUrl).toString();
+                if (!isAllowedRedirectUrl(nextUrl)) {
+                    console.warn("[magnet] Заблокирован редирект на внутренний адрес");
+                    break;
+                }
+                currentUrl = nextUrl;
                 continue;
             }
 
@@ -1280,7 +1347,45 @@ app.post("/api/history", async (req, res) => {
 // SETTINGS (.env management)
 // =============================
 
-// Read .env file and return parsed key-value pairs (mask API keys)
+const SECRET_MASK = "••••••••";
+const SENSITIVE_KEY_PARTS = ["API_KEY", "KEY", "TOKEN"];
+const ALLOWED_ENV_KEYS = new Set([
+    "PROWLARR_ENABLED",
+    "PROWLARR_NAME",
+    "PROWLARR_URL",
+    "PROWLARR_API_KEY",
+    "PROWLARR_ENABLED_2",
+    "PROWLARR_NAME_2",
+    "PROWLARR_URL_2",
+    "PROWLARR_API_KEY_2",
+    "JACKETT_ENABLED",
+    "JACKETT_NAME",
+    "JACKETT_URL",
+    "JACKETT_API_KEY",
+    "JACKETT_INDEXERS",
+    "JACKETT_ENABLED_2",
+    "JACKETT_NAME_2",
+    "JACKETT_URL_2",
+    "JACKETT_API_KEY_2",
+    "JACKETT_INDEXERS_2",
+    "TM_ENABLED",
+    "TM_URL",
+    "TM_API_KEY",
+    "TG_ENABLED",
+    "TG_BOT_TOKEN",
+    "TG_ALLOWED_USERS",
+    "TG_BACKEND",
+    "TG_TRACKERS",
+    "TG_SORT",
+    "TG_PAGE_SIZE"
+]);
+
+function isSensitiveEnvKey(key) {
+    const upper = String(key || "").toUpperCase();
+    return SENSITIVE_KEY_PARTS.some(part => upper.includes(part));
+}
+
+// Read .env file and return parsed key-value pairs (mask sensitive keys)
 app.get("/api/settings", (req, res) => {
 
     try {
@@ -1290,8 +1395,6 @@ app.get("/api/settings", (req, res) => {
         const content = fs.readFileSync(envPath, "utf-8");
 
         const settings = {};
-
-        const sensitiveKeys = ["API_KEY", "KEY", "TOKEN"];
 
         content.split("\n").forEach(line => {
 
@@ -1305,9 +1408,15 @@ app.get("/api/settings", (req, res) => {
 
             const key = trimmed.substring(0, eqIdx).trim();
 
-            const value = trimmed.substring(eqIdx + 1).trim();
+            if (!ALLOWED_ENV_KEYS.has(key)) return;
 
-            settings[key] = { value, sensitive: sensitiveKeys.some(s => key.toUpperCase().includes(s)) };
+            const rawValue = trimmed.substring(eqIdx + 1).trim();
+            const sensitive = isSensitiveEnvKey(key);
+
+            settings[key] = {
+                value: sensitive && rawValue ? SECRET_MASK : rawValue,
+                sensitive
+            };
 
         });
 
@@ -1325,6 +1434,18 @@ app.get("/api/settings", (req, res) => {
 
 
 function updateEnvSettings(newValues) {
+
+    const sanitized = {};
+    for (const [key, rawVal] of Object.entries(newValues || {})) {
+        if (!ALLOWED_ENV_KEYS.has(key)) continue;
+        const cleanVal = String(rawVal ?? "").replace(/[\r\n]+/g, "").trim();
+        if (isSensitiveEnvKey(key) && cleanVal === SECRET_MASK) {
+            continue;
+        }
+        sanitized[key] = cleanVal;
+    }
+
+    if (Object.keys(sanitized).length === 0) return;
 
     const envPath = path.join(__dirname, ".env");
 
@@ -1356,11 +1477,11 @@ function updateEnvSettings(newValues) {
 
         const key = trimmed.substring(0, eqIdx).trim();
 
-        if (key in newValues) {
+        if (key in sanitized) {
 
             updated.add(key);
 
-            return `${key}=${newValues[key]}`;
+            return `${key}=${sanitized[key]}`;
 
         }
 
@@ -1368,7 +1489,7 @@ function updateEnvSettings(newValues) {
 
     });
 
-    for (const [key, value] of Object.entries(newValues)) {
+    for (const [key, value] of Object.entries(sanitized)) {
 
         if (!updated.has(key)) {
 
@@ -1380,9 +1501,9 @@ function updateEnvSettings(newValues) {
 
     fs.writeFileSync(envPath, result.join("\n") + "\n", "utf-8");
 
-    for (const [key, value] of Object.entries(newValues)) {
+    for (const [key, value] of Object.entries(sanitized)) {
 
-        process.env[key] = String(value);
+        process.env[key] = value;
 
     }
 
@@ -1556,6 +1677,10 @@ app.post("/api/tm/torrents", async (req, res) => {
 
 // Скачивание и валидация .torrent-файла по ссылке (с ручной обработкой редиректов)
 async function fetchTorrentBuffer(url) {
+    if (!isAllowedBackendUrl(url)) {
+        return { ok: false, status: 403, message: "Запрещённый хост: скачивание разрешено только с настроенных серверов Prowlarr/Jackett" };
+    }
+
     let currentUrl = url;
     let buf = null;
 
@@ -1582,7 +1707,11 @@ async function fetchTorrentBuffer(url) {
                     message: "Трекер отдаёт magnet-ссылку, а не .torrent файл (в Prowlarr для этого индексатора включены magnet-ссылки). Добавьте раздачу в качалку через кнопку magnet, либо отключите magnet-ссылки в Prowlarr."
                 };
             }
-            currentUrl = new URL(loc, currentUrl).toString();
+            const nextUrl = new URL(loc, currentUrl).toString();
+            if (!isAllowedRedirectUrl(nextUrl)) {
+                return { ok: false, status: 403, message: "Заблокирован редирект на внутренний адрес" };
+            }
+            currentUrl = nextUrl;
             continue;
         }
 

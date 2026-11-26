@@ -212,9 +212,9 @@ class TorrentApp {
 
             const active = this.selectedCategories.has(cat.id);
 
-            html += `<div class="category-item${active ? " active" : ""}" data-id="${cat.id}">
-                <input type="checkbox" class="category-checkbox" value="${cat.id}"${active ? " checked" : ""}>
-                <span class="category-name">${cat.name}</span>
+            html += `<div class="category-item${active ? " active" : ""}" data-id="${this.escapeHtml(cat.id)}">
+                <input type="checkbox" class="category-checkbox" value="${this.escapeHtml(cat.id)}"${active ? " checked" : ""}>
+                <span class="category-name">${this.escapeHtml(cat.name)}</span>
             </div>`;
 
         });
@@ -1994,9 +1994,9 @@ ${this.escapeHtml(message) || "Не удалось получить резуль
             const displayName = this.getBackendDisplayName(displayBackend);
             const displayIcon = this.getBackendIcon(displayBackend);
             html += `<div class="backend-actions">`;
-            html += `<button class="backend-toggle active" data-backend="${displayBackend}" title="${displayName}">
-                <img src="${displayIcon}" alt="${displayName}">
-                <span class="backend-name">${displayName}</span>
+            html += `<button class="backend-toggle active" data-backend="${this.escapeHtml(displayBackend)}" title="${this.escapeHtml(displayName)}">
+                <img src="${this.escapeHtml(displayIcon)}" alt="${this.escapeHtml(displayName)}">
+                <span class="backend-name">${this.escapeHtml(displayName)}</span>
             </button>`;
             html += `</div>`;
         }
@@ -2015,7 +2015,7 @@ ${this.escapeHtml(message) || "Не удалось получить резуль
 
             const active = this.selectedTrackers.has(t.id);
 
-            html += `<span class="tracker-tag${active ? " active" : ""}" data-id="${t.id}">${t.name}</span>`;
+            html += `<span class="tracker-tag${active ? " active" : ""}" data-id="${this.escapeHtml(t.id)}">${this.escapeHtml(t.name)}</span>`;
 
         });
 
@@ -2394,11 +2394,7 @@ ${this.escapeHtml(message) || "Не удалось получить резуль
 
             e.stopPropagation();
 
-            if (item.details) {
-
-                window.open(item.details, "_blank");
-
-            }
+            this.openExternalUrl(item.details);
 
         });
 
@@ -3014,9 +3010,9 @@ ${this.escapeHtml(message) || "Не удалось получить резуль
                 const value = setting ? setting.value : "";
                 const checked = value === "true" || value === "1" ? "checked" : "";
                 const epName = (data.settings[def.nameKey]?.value || "").trim() || def.toggleLabel;
-                let html = `<div class="env-endpoint" data-toggle-key="${def.toggleKey}">`;
-                html += `<div class="env-endpoint-title"><span>${epName}</span>`;
-                html += `<label class="toggle-switch"><input class="env-input" type="checkbox" data-key="${def.toggleKey}" ${checked}><span class="toggle-slider"></span></label>`;
+                let html = `<div class="env-endpoint" data-toggle-key="${this.escapeHtml(def.toggleKey)}">`;
+                html += `<div class="env-endpoint-title"><span>${this.escapeHtml(epName)}</span>`;
+                html += `<label class="toggle-switch"><input class="env-input" type="checkbox" data-key="${this.escapeHtml(def.toggleKey)}" ${checked}><span class="toggle-slider"></span></label>`;
                 html += `</div>`;
                 for (const key of def.fields) {
                     const s = data.settings[key];
@@ -3036,7 +3032,7 @@ ${this.escapeHtml(message) || "Не удалось получить резуль
 
             for (const [groupName, bdef] of Object.entries(backendDefs)) {
                 const displayTitle = (data.settings[bdef.nameKey]?.value || "").trim() || groupName;
-                html += `<div class="env-group"><div class="env-group-title"><img src="${bdef.icon}" alt="${groupName}" class="env-group-icon">${displayTitle}</div>`;
+                html += `<div class="env-group"><div class="env-group-title"><img src="${this.escapeHtml(bdef.icon)}" alt="${this.escapeHtml(groupName)}" class="env-group-icon">${this.escapeHtml(displayTitle)}</div>`;
                 html += renderEndpoint(bdef.primary);
                 const sec = bdef.secondary;
                 const secActive = (data.settings[sec.toggleKey]?.value === "true") || sec.fields.some(k => (data.settings[k]?.value || "").trim() !== "");
@@ -3188,7 +3184,7 @@ ${this.escapeHtml(message) || "Не удалось получить резуль
 
             console.error("loadEnvSettings error:", err);
 
-            this.envForm.innerHTML = `<div class="env-error">Ошибка загрузки настроек: ${err.message}</div>`;
+            this.envForm.innerHTML = `<div class="env-error">Ошибка загрузки настроек: ${this.escapeHtml(err.message)}</div>`;
 
         }
 
@@ -3693,7 +3689,7 @@ ${item.details ? `<button class="action-icon details" title="Страница р
 
             detailsBtn?.addEventListener("click", (e) => {
                 e.stopPropagation();
-                if (item.details) window.open(item.details, "_blank");
+                this.openExternalUrl(item.details);
             });
 
             const removeBtn = row.querySelector(".action-icon.fav-remove");
@@ -3818,6 +3814,12 @@ ${item.details ? `<button class="action-icon details" title="Страница р
 
         input.addEventListener("blur", () => finish(true));
 
+    }
+
+    openExternalUrl(url) {
+        if (typeof url === "string" && /^https?:\/\//i.test(url.trim())) {
+            window.open(url.trim(), "_blank", "noopener,noreferrer");
+        }
     }
 
     async copyToClipboard(text) {
