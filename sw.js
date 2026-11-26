@@ -1,4 +1,4 @@
-const CACHE = "torrent-search-v55";
+const CACHE = "torrent-search-v61";
 
 const STATIC_ASSETS = [
   "/index.html",

@@ -787,6 +787,33 @@ body.search-open .results{
     font-size:15px;
 
 }
+
+.empty-hints{
+    display:flex;
+    flex-wrap:wrap;
+    justify-content:center;
+    gap:8px;
+    margin-top:18px;
+    max-width:420px;
+}
+
+.empty-hint-btn{
+    padding:8px 14px;
+    border-radius:10px;
+    border:1px solid rgba(46,166,255,.35);
+    background:rgba(46,166,255,.10);
+    color:var(--primary);
+    font-size:13px;
+    font-weight:600;
+    font-family:inherit;
+    cursor:pointer;
+    transition:all .18s;
+}
+
+.empty-hint-btn:hover{
+    background:rgba(46,166,255,.20);
+    border-color:var(--primary);
+}
 /* ==========================================================
    CARD
 ========================================================== */
@@ -3715,6 +3742,120 @@ body.search-open .results{
 .env-close-btn svg{
     width:16px;
     height:16px;
+}
+
+/* ---------- TELEGRAM SETTINGS ---------- */
+
+.tg-backend-list{
+    display:flex;
+    flex-wrap:wrap;
+    gap:8px;
+    margin-top:4px;
+}
+
+.tg-backend-pill{
+    display:inline-flex;
+    align-items:center;
+    gap:8px;
+    padding:8px 14px;
+    border-radius:10px;
+    border:1px solid var(--border);
+    background:var(--search-bg);
+    color:var(--text-secondary);
+    font-size:13px;
+    font-weight:600;
+    font-family:inherit;
+    cursor:pointer;
+    transition:all .18s;
+}
+
+.tg-backend-pill img{
+    width:18px;
+    height:18px;
+    object-fit:contain;
+    pointer-events:none;
+}
+
+.tg-backend-pill:hover:not(:disabled){
+    background:var(--fill-hover);
+    color:var(--text);
+}
+
+.tg-backend-pill.active{
+    background:rgba(46,166,255,.15);
+    border-color:rgba(46,166,255,.5);
+    color:var(--primary);
+}
+
+.tg-backend-pill:disabled{
+    opacity:.5;
+    cursor:not-allowed;
+}
+
+.tg-trackers-header{
+    display:flex;
+    align-items:center;
+    justify-content:space-between;
+    gap:8px;
+}
+
+.tg-trackers-actions{
+    display:flex;
+    gap:6px;
+}
+
+.tg-trackers-btn{
+    padding:3px 8px;
+    border-radius:6px;
+    border:1px solid var(--border);
+    background:transparent;
+    color:var(--text-secondary);
+    font-size:11px;
+    font-family:inherit;
+    cursor:pointer;
+    transition:all .15s;
+}
+
+.tg-trackers-btn:hover{
+    background:var(--fill-hover);
+    color:var(--text);
+}
+
+.tg-trackers-box{
+    display:flex;
+    flex-wrap:wrap;
+    gap:6px;
+    margin-top:6px;
+    padding:10px;
+    border-radius:10px;
+    background:var(--fill-subtle);
+    border:1px solid var(--border);
+    max-height:180px;
+    overflow-y:auto;
+}
+
+.tg-tracker-item{
+    display:inline-flex;
+    align-items:center;
+    gap:6px;
+    padding:5px 10px;
+    border-radius:8px;
+    background:var(--search-bg);
+    border:1px solid var(--border);
+    font-size:12px;
+    color:var(--text);
+    cursor:pointer;
+    user-select:none;
+}
+
+.tg-tracker-item input{
+    accent-color:var(--primary);
+    cursor:pointer;
+}
+
+.tg-trackers-loading{
+    font-size:12px;
+    color:var(--text-secondary);
 }
 
 /* ---------- THEME SWAP (animated sun/moon) ---------- */

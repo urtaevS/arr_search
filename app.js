@@ -3,7 +3,7 @@
 // =====================================================
 
 // Показывать ли кнопку «В TorrentMonitor» на карточках результатов.
-let TM_BUTTON_ENABLED = true;
+let TM_BUTTON_ENABLED = false;
 
 class TorrentApp {
 
@@ -726,8 +726,9 @@ class TorrentApp {
                     // Reload backend enabled settings after saving
                     await this.loadBackendEnabledSettings();
 
-                    // Reload indexers with new backend settings
+                    // Reload indexers and categories with new backend settings
                     await this.loadIndexers();
+                    await this.loadCategories();
 
                 } catch (err) {
 
@@ -1287,6 +1288,158 @@ ${phrases[index]}
 
     }
 
+    fixKeyboardLayout(text) {
+        const en = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`";
+        const ru = "йцукенгшщзхъфывапролджэячсмитьбюё";
+        const hasEn = /[a-z]/i.test(text);
+        const hasRu = /[а-яё]/i.test(text);
+
+        if (hasEn && !hasRu) {
+            // Предлагаем только если похоже на ошибочную раскладку (нет гласных или есть спецсимволы внутри)
+            const letters = text.replace(/[^a-z]/gi, "");
+            if (letters.length >= 3 && (!/[aeiouy]/i.test(letters) || /[\[\];',.]/.test(text))) {
+                return text.split("").map(ch => {
+                    const low = ch.toLowerCase();
+                    const idx = en.indexOf(low);
+                    if (idx === -1) return ch;
+                    const mapped = ru[idx];
+                    return ch !== low ? mapped.toUpperCase() : mapped;
+                }).join("");
+            }
+        } else if (hasRu && !hasEn) {
+            const letters = text.replace(/[^а-яё]/gi, "");
+            if (letters.length >= 3 && !/[аеёиоуыэюя]/i.test(letters)) {
+                return text.split("").map(ch => {
+                    const low = ch.toLowerCase();
+                    const idx = ru.indexOf(low);
+                    if (idx === -1) return ch;
+                    const mapped = en[idx];
+                    return ch !== low ? mapped.toUpperCase() : mapped;
+                }).join("");
+            }
+        }
+        return "";
+    }
+
+    cleanSearchQuery(text) {
+        const stopWords = /\b(скачать|торрент|бесплатно|онлайн|смотреть|фильм|сериал|torrent|download|free)\b/gi;
+        const cleaned = String(text || "")
+            .replace(stopWords, " ")
+            .replace(/[«»"'()\[\]]/g, " ")
+            .replace(/\s+/g, " ")
+            .trim();
+        if (cleaned && cleaned.toLowerCase() !== String(text || "").trim().toLowerCase() && cleaned.length >= 2) {
+            return cleaned;
+        }
+        return "";
+    }
+
+    buildSearchHints(errorMessage = "") {
+        const hints = [];
+        const query = (this.input?.value || "").trim();
+        const errText = [
+            errorMessage,
+            ...(this.lastSearchErrors || []).map(e => `${e.indexer} ${e.message}`)
+        ].join(" ").toLowerCase();
+
+        if (this.hiddenTrackers.size > 0 && this.resultsData.length > 0) {
+            hints.push({
+                label: "Показать все трекеры (сбросить фильтр)",
+                onClick: () => {
+                    this.hiddenTrackers.clear();
+                    this.currentPage = 0;
+                    this.applySortAndFilter();
+                }
+            });
+        }
+
+        if (this.selectedTrackers.size > 0 && this.indexers.length > 0 && this.selectedTrackers.size < this.indexers.length) {
+            hints.push({
+                label: "Искать по всем трекерам",
+                onClick: () => {
+                    this.indexers.forEach(t => this.selectedTrackers.add(t.id));
+                    this.search();
+                }
+            });
+        }
+
+        if (this.selectedCategories.size > 0) {
+            hints.push({
+                label: "Сбросить категории и повторить",
+                onClick: () => {
+                    this.selectedCategories.clear();
+                    this.updateCategoryFilterIcon();
+                    this.search();
+                }
+            });
+        }
+
+        if (query && !errorMessage) {
+            const layoutFixed = this.fixKeyboardLayout(query);
+            if (layoutFixed) {
+                hints.push({
+                    label: `Возможно, имелось в виду: «${layoutFixed}»`,
+                    onClick: () => {
+                        this.input.value = layoutFixed;
+                        this.search();
+                    }
+                });
+            }
+
+            const cleaned = this.cleanSearchQuery(query);
+            if (cleaned) {
+                hints.push({
+                    label: `Убрать лишние слова: «${cleaned}»`,
+                    onClick: () => {
+                        this.input.value = cleaned;
+                        this.search();
+                    }
+                });
+            }
+        }
+
+        if (/401|403|unauthorized|forbidden|apikey|api.?key/i.test(errText)) {
+            hints.push({
+                label: "Проверьте API-ключ в настройках",
+                onClick: () => this.openEnv()
+            });
+        } else if (/enotfound|ehostunreach|econnrefused|timed? ?out|таймаут|недоступ|не ответил/i.test(errText)) {
+            hints.push({
+                label: "Проверьте URL сервера в настройках",
+                onClick: () => this.openEnv()
+            });
+        } else if (this.getAvailableSources().length > 1) {
+            const nextSources = this.getAvailableSources().filter(s => s !== this.activeBackend);
+            if (nextSources.length > 0) {
+                const nextName = this.getBackendDisplayName(nextSources[0]);
+                hints.push({
+                    label: `Попробовать через ${nextName}`,
+                    onClick: () => {
+                        this.activeBackend = nextSources[0];
+                        this.loadIndexers().then(() => this.search());
+                    }
+                });
+            }
+        }
+
+        return hints;
+    }
+
+    renderHintsBlock(container, hints) {
+        if (!container || !hints || hints.length === 0) return;
+        const wrap = document.createElement("div");
+        wrap.className = "empty-hints";
+        hints.forEach(h => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "empty-hint-btn";
+            btn.textContent = h.label;
+            btn.addEventListener("click", h.onClick);
+            wrap.appendChild(btn);
+        });
+        container.appendChild(wrap);
+    }
+
     showNoResults() {
 
         this.stopLoader();
@@ -1318,6 +1471,9 @@ ${phrases[index]}
 </section>
 
 `;
+
+        const emptySection = this.results.querySelector(".empty");
+        this.renderHintsBlock(emptySection, this.buildSearchHints());
 
         this.createIcons();
 
@@ -1536,6 +1692,9 @@ ${this.escapeHtml(message) || "Не удалось получить резуль
 </section>
 
 `;
+
+        const emptySection = this.results.querySelector(".empty");
+        this.renderHintsBlock(emptySection, this.buildSearchHints(message || "Ошибка"));
 
         this.createIcons();
 
@@ -2144,7 +2303,7 @@ ${this.escapeHtml(message) || "Не удалось получить резуль
 
         const magnetBtn = node.querySelector(".magnet");
 
-        if (!item.magnet) {
+        if (!item.magnet && !item.torrent) {
 
             magnetBtn.style.display = "none";
 
@@ -2155,7 +2314,7 @@ ${this.escapeHtml(message) || "Не удалось получить резуль
 
                 e.stopPropagation();
 
-                this.copyToClipboard(item.magnet);
+                this.handleMagnetClick(item, magnetBtn);
 
             });
 
@@ -2185,16 +2344,24 @@ ${this.escapeHtml(message) || "Не удалось получить резуль
         // Скачать torrent
         // ==========================
 
-        node.querySelector(".torrent").addEventListener("click", (e) => {
+        const torrentBtn = node.querySelector(".torrent");
 
-            e.stopPropagation();
+        if (!item.torrent) {
 
-            if (item.torrent) {
+            torrentBtn.style.display = "none";
 
-                window.open(item.torrent, "_blank");
+        }
+        else {
 
-            }
-        });
+            torrentBtn.addEventListener("click", (e) => {
+
+                e.stopPropagation();
+
+                this.downloadTorrentFile(item, torrentBtn);
+
+            });
+
+        }
 
         // ==========================
         // Сохранить .torrent в качалку (watch folder)
@@ -2913,7 +3080,51 @@ ${this.escapeHtml(message) || "Не удалось получить резуль
                 html += `</div>`;
             }
 
+            // Telegram Bot group
+            {
+                const tgEnabledVal = data.settings.TG_ENABLED?.value || "";
+                const tgChecked = tgEnabledVal === "true" || tgEnabledVal === "1" ? "checked" : "";
+                const tgToken = data.settings.TG_BOT_TOKEN?.value || "";
+                const tgUsers = data.settings.TG_ALLOWED_USERS?.value || "";
+                const tgBackend = data.settings.TG_BACKEND?.value || this.getAvailableSources()[0] || "prowlarr";
+                const tgTrackers = data.settings.TG_TRACKERS?.value || "";
+
+                const tgIconHtml = `<svg class="env-group-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>`;
+
+                html += `<div class="env-group" id="envGroupTelegram">
+                    <div class="env-group-title">${tgIconHtml}Telegram Bot<label class="toggle-switch"><input class="env-input" type="checkbox" data-key="TG_ENABLED" ${tgChecked}><span class="toggle-slider"></span></label></div>
+                    <div class="env-field">
+                        <span class="env-hint">API Token (от @BotFather)</span>
+                        <input class="env-input" id="env_TG_BOT_TOKEN" type="password" value="${this.escapeHtml(tgToken)}" data-key="TG_BOT_TOKEN" title="TG_BOT_TOKEN" aria-label="TG_BOT_TOKEN" autocomplete="off">
+                    </div>
+                    <div class="env-field">
+                        <span class="env-hint">Разрешённые Telegram ID (через запятую)</span>
+                        <input class="env-input" id="env_TG_ALLOWED_USERS" type="text" value="${this.escapeHtml(tgUsers)}" data-key="TG_ALLOWED_USERS" placeholder="Например: 123456789, 987654321" title="TG_ALLOWED_USERS" aria-label="TG_ALLOWED_USERS" autocomplete="off">
+                    </div>
+                    <div class="env-field">
+                        <span class="env-hint">Основной индексатор</span>
+                        <input type="hidden" class="env-input" id="env_TG_BACKEND" data-key="TG_BACKEND" value="${this.escapeHtml(tgBackend)}">
+                        <div id="tgBackendList" class="tg-backend-list"></div>
+                    </div>
+                    <div class="env-field">
+                        <div class="tg-trackers-header">
+                            <span class="env-hint">Трекеры для поиска</span>
+                            <div class="tg-trackers-actions">
+                                <button type="button" class="tg-trackers-btn" id="tgSelectAll">Все</button>
+                                <button type="button" class="tg-trackers-btn" id="tgSelectNone">Сбросить</button>
+                            </div>
+                        </div>
+                        <input type="hidden" class="env-input" id="env_TG_TRACKERS" data-key="TG_TRACKERS" value="${this.escapeHtml(tgTrackers)}">
+                        <div id="tgTrackersBox" class="tg-trackers-box">
+                            <span class="tg-trackers-loading">Загрузка трекеров...</span>
+                        </div>
+                    </div>
+                </div>`;
+            }
+
             this.envForm.innerHTML = html;
+
+            this.initTelegramEnvControls();
 
             const applyToggle = (input) => {
                 const toggleKey = input.dataset.key;
@@ -2980,6 +3191,169 @@ ${this.escapeHtml(message) || "Не удалось получить резуль
             this.envForm.innerHTML = `<div class="env-error">Ошибка загрузки настроек: ${err.message}</div>`;
 
         }
+
+    }
+
+    async initTelegramEnvControls() {
+
+        const backendInput = document.getElementById("env_TG_BACKEND");
+        const backendListEl = document.getElementById("tgBackendList");
+        const trackersInput = document.getElementById("env_TG_TRACKERS");
+        const trackersBox = document.getElementById("tgTrackersBox");
+        const btnAll = document.getElementById("tgSelectAll");
+        const btnNone = document.getElementById("tgSelectNone");
+
+        if (!backendInput || !backendListEl || !trackersInput || !trackersBox) return;
+
+        const getVal = (key) => {
+            const el = this.envForm.querySelector(`.env-input[data-key="${key}"]`);
+            if (!el) return "";
+            return el.type === "checkbox" ? el.checked : (el.value || "").trim();
+        };
+
+        const getLiveSources = () => {
+            const defs = [
+                { key: "prowlarr", en: "PROWLARR_ENABLED", url: "PROWLARR_URL", api: "PROWLARR_API_KEY", name: "PROWLARR_NAME", defName: "Prowlarr", icon: "icons/prowlarr.png" },
+                { key: "prowlarr2", en: "PROWLARR_ENABLED_2", url: "PROWLARR_URL_2", api: "PROWLARR_API_KEY_2", name: "PROWLARR_NAME_2", defName: "Prowlarr 2", icon: "icons/prowlarr.png" },
+                { key: "jackett", en: "JACKETT_ENABLED", url: "JACKETT_URL", api: "JACKETT_API_KEY", name: "JACKETT_NAME", defName: "Jackett", icon: "icons/jackett.png" },
+                { key: "jackett2", en: "JACKETT_ENABLED_2", url: "JACKETT_URL_2", api: "JACKETT_API_KEY_2", name: "JACKETT_NAME_2", defName: "Jackett 2", icon: "icons/jackett.png" },
+            ];
+            return defs
+                .filter(d => getVal(d.en) === true && getVal(d.url) && getVal(d.api))
+                .map(d => ({
+                    key: d.key,
+                    name: getVal(d.name) || d.defName,
+                    icon: d.icon
+                }));
+        };
+
+        const syncTrackersValue = (triggerChange = true) => {
+            const checked = Array.from(trackersBox.querySelectorAll(".tg-tracker-cb:checked"))
+                .map(cb => cb.value);
+            trackersInput.value = checked.join(",");
+            if (triggerChange) {
+                trackersInput.dispatchEvent(new Event("change", { bubbles: true }));
+            }
+        };
+
+        const loadTgIndexers = async (backend) => {
+            if (!backend) {
+                trackersBox.innerHTML = `<span class="tg-trackers-loading">Нет включённых индексаторов</span>`;
+                return;
+            }
+            trackersBox.innerHTML = `<span class="tg-trackers-loading">Загрузка трекеров...</span>`;
+            try {
+                const res = await fetch(`/api/indexers?backend=${encodeURIComponent(backend)}`);
+                const list = res.ok ? await res.json() : [];
+                if (!Array.isArray(list) || list.length === 0) {
+                    trackersBox.innerHTML = `<span class="tg-trackers-loading">Трекеры не найдены для этого индексатора</span>`;
+                    return;
+                }
+
+                const selectedSet = new Set(
+                    (trackersInput.value || "")
+                        .split(",")
+                        .map(s => s.trim())
+                        .filter(Boolean)
+                );
+
+                trackersBox.innerHTML = list.map(idx => {
+                    const checked = selectedSet.has(String(idx.id)) ? " checked" : "";
+                    return `<label class="tg-tracker-item">
+                        <input type="checkbox" class="tg-tracker-cb" value="${this.escapeHtml(idx.id)}"${checked}>
+                        <span>${this.escapeHtml(idx.name || idx.id)}</span>
+                    </label>`;
+                }).join("");
+
+                const tgToggle = document.querySelector('#envGroupTelegram .env-input[data-key="TG_ENABLED"]');
+                const isTgEnabled = tgToggle ? tgToggle.checked : true;
+                trackersBox.querySelectorAll(".tg-tracker-cb").forEach(cb => {
+                    cb.disabled = !isTgEnabled;
+                    cb.addEventListener("change", () => syncTrackersValue(true));
+                });
+            } catch (_) {
+                trackersBox.innerHTML = `<span class="tg-trackers-loading">Ошибка загрузки трекеров</span>`;
+            }
+        };
+
+        const renderBackends = (reloadIndexersIfChanged = false) => {
+            const sources = getLiveSources();
+            const tgToggle = document.querySelector('#envGroupTelegram .env-input[data-key="TG_ENABLED"]');
+            const isTgEnabled = tgToggle ? tgToggle.checked : true;
+
+            if (sources.length === 0) {
+                backendListEl.innerHTML = `<span class="tg-trackers-loading">Включите хотя бы один Prowlarr или Jackett выше</span>`;
+                if (backendInput.value) {
+                    backendInput.value = "";
+                    loadTgIndexers("");
+                }
+                return;
+            }
+
+            let activeKey = backendInput.value;
+            let changed = false;
+            if (!sources.some(s => s.key === activeKey)) {
+                activeKey = sources[0].key;
+                backendInput.value = activeKey;
+                trackersInput.value = "";
+                changed = true;
+            }
+
+            backendListEl.innerHTML = sources.map(s => {
+                const active = s.key === activeKey ? " active" : "";
+                return `<button type="button" class="tg-backend-pill${active}" data-backend="${this.escapeHtml(s.key)}"${isTgEnabled ? "" : " disabled"}>
+                    <img src="${this.escapeHtml(s.icon)}" alt="${this.escapeHtml(s.name)}">
+                    <span>${this.escapeHtml(s.name)}</span>
+                </button>`;
+            }).join("");
+
+            backendListEl.querySelectorAll(".tg-backend-pill").forEach(btn => {
+                btn.addEventListener("click", () => {
+                    const key = btn.dataset.backend;
+                    if (!key || key === backendInput.value) return;
+                    backendInput.value = key;
+                    trackersInput.value = "";
+                    renderBackends(false);
+                    backendInput.dispatchEvent(new Event("change", { bubbles: true }));
+                    loadTgIndexers(key);
+                });
+            });
+
+            if (reloadIndexersIfChanged && changed) {
+                backendInput.dispatchEvent(new Event("change", { bubbles: true }));
+                loadTgIndexers(activeKey);
+            }
+        };
+
+        btnAll?.addEventListener("click", () => {
+            trackersBox.querySelectorAll(".tg-tracker-cb").forEach(cb => { cb.checked = true; });
+            syncTrackersValue(true);
+        });
+
+        btnNone?.addEventListener("click", () => {
+            trackersBox.querySelectorAll(".tg-tracker-cb").forEach(cb => { cb.checked = false; });
+            syncTrackersValue(true);
+        });
+
+        const tgToggle = document.querySelector('#envGroupTelegram .env-input[data-key="TG_ENABLED"]');
+        tgToggle?.addEventListener("change", () => {
+            const enabled = tgToggle.checked;
+            backendListEl.querySelectorAll(".tg-backend-pill").forEach(b => { b.disabled = !enabled; });
+            trackersBox.querySelectorAll(".tg-tracker-cb").forEach(cb => { cb.disabled = !enabled; });
+        });
+
+        // Реагируем на включение/выключение и правку индексаторов выше в реальном времени
+        this.envForm.addEventListener("change", (e) => {
+            const input = e.target.closest(".env-input");
+            if (!input) return;
+            const k = input.dataset.key || "";
+            if (/^(PROWLARR|JACKETT)_/.test(k)) {
+                renderBackends(true);
+            }
+        });
+
+        renderBackends(false);
+        await loadTgIndexers(backendInput.value);
 
     }
 
@@ -3070,8 +3444,9 @@ ${this.escapeHtml(message) || "Не удалось получить резуль
             // Reload backend enabled settings after saving
             await this.loadBackendEnabledSettings();
 
-            // Reload indexers with new backend settings
+            // Reload indexers and categories with new backend settings
             await this.loadIndexers();
+            await this.loadCategories();
 
         } catch (err) {
 
@@ -3090,6 +3465,10 @@ ${this.escapeHtml(message) || "Не удалось получить резуль
             const data = await res.json();
 
             if (!data.ok) throw new Error(data.message);
+
+            const prevTmEnabled = TM_BUTTON_ENABLED;
+            const tmSetting = data.settings.TM_ENABLED?.value;
+            TM_BUTTON_ENABLED = tmSetting === "true" || tmSetting === "1";
 
             this.prowlarrEnabled = data.settings.PROWLARR_ENABLED?.value === "true";
 
@@ -3128,6 +3507,10 @@ ${this.escapeHtml(message) || "Не удалось получить резуль
             const available = this.getAvailableSources();
             if (!available.includes(this.activeBackend)) {
                 this.activeBackend = available[0] || "prowlarr";
+            }
+
+            if (prevTmEnabled !== TM_BUTTON_ENABLED && this.resultsData.length > 0) {
+                this.applySortAndFilter();
             }
 
         } catch (err) {
@@ -3273,7 +3656,7 @@ ${item.seeders != null ? `<span class="fav-sep">·</span><span class="fav-seeder
 </div>
 </div>
 <div class="fav-actions">
-${item.magnet ? `<button class="action-icon magnet" title="Magnet-ссылка"><i data-lucide="magnet"></i></button>` : ""}
+${(item.magnet || item.torrent) ? `<button class="action-icon magnet" title="Magnet-ссылка"><i data-lucide="magnet"></i></button>` : ""}
 ${item.torrent ? `<button class="action-icon torrent" title="Скачать .torrent"><i data-lucide="download"></i></button>` : ""}
 ${item.details ? `<button class="action-icon details" title="Страница раздачи"><i data-lucide="globe"></i></button>` : ""}
 <button class="action-icon fav-remove" title="Убрать из избранного"><i data-lucide="trash-2"></i></button>
@@ -3296,14 +3679,14 @@ ${item.details ? `<button class="action-icon details" title="Страница р
 
             magnetBtn?.addEventListener("click", (e) => {
                 e.stopPropagation();
-                this.copyToClipboard(item.magnet);
+                this.handleMagnetClick(item, magnetBtn);
             });
 
             const torrentBtn = row.querySelector(".action-icon.torrent");
 
             torrentBtn?.addEventListener("click", (e) => {
                 e.stopPropagation();
-                if (item.torrent) window.open(item.torrent, "_blank");
+                if (item.torrent) this.downloadTorrentFile(item, torrentBtn);
             });
 
             const detailsBtn = row.querySelector(".action-icon.details");
@@ -3562,6 +3945,108 @@ ${item.details ? `<button class="action-icon details" title="Страница р
         } catch (err) {
 
             this.showToast("Не удалось отправить в TorrentMonitor");
+
+        }
+
+    }
+
+    async handleMagnetClick(item, btn) {
+
+        const current = (item && item.magnet) ? String(item.magnet).trim() : "";
+
+        if (/^magnet:/i.test(current)) {
+
+            this.copyToClipboard(current);
+            return;
+
+        }
+
+        const sourceUrl = current || (item && item.torrent) || "";
+
+        if (!sourceUrl) return;
+
+        if (btn) btn.disabled = true;
+
+        try {
+
+            const res = await fetch("/api/magnet", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ url: sourceUrl, title: item.title || "" })
+            });
+
+            const data = await res.json().catch(() => ({}));
+
+            const resolvedMagnet = (data && data.magnet) || sourceUrl;
+
+            if (data && data.resolved && /^magnet:/i.test(resolvedMagnet)) {
+
+                item.magnet = resolvedMagnet;
+                this.copyToClipboard(resolvedMagnet);
+
+            } else {
+
+                this.copyToClipboard(resolvedMagnet);
+
+            }
+
+        } catch (err) {
+
+            this.copyToClipboard(sourceUrl);
+
+        } finally {
+
+            if (btn) btn.disabled = false;
+
+        }
+
+    }
+
+    async downloadTorrentFile(item, btn) {
+
+        const url = item && item.torrent ? String(item.torrent).trim() : "";
+
+        if (!url) return;
+
+        if (btn) btn.disabled = true;
+
+        try {
+
+            const endpoint = `/api/torrents/download?url=${encodeURIComponent(url)}&title=${encodeURIComponent(item.title || "")}`;
+
+            const res = await fetch(endpoint);
+
+            if (!res.ok) {
+
+                const data = await res.json().catch(() => ({}));
+                this.showToast(data.message || "Не удалось скачать .torrent");
+                return;
+
+            }
+
+            const blob = await res.blob();
+            const safeName = String(item.title || "torrent")
+                .replace(/[<>:"/\\|?*\x00-\x1F]/g, " ")
+                .replace(/\s+/g, " ")
+                .trim()
+                .slice(0, 120) || "torrent";
+
+            const blobUrl = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = blobUrl;
+            a.download = `${safeName}.torrent`;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+
+        } catch (err) {
+
+            this.showToast("Не удалось скачать .torrent");
+
+        } finally {
+
+            if (btn) btn.disabled = false;
 
         }
 

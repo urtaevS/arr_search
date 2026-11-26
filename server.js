@@ -8,6 +8,8 @@ import { fileURLToPath } from "url";
 import os from "os";
 import fs from "fs";
 import { promises as fsp } from "fs";
+import crypto from "crypto";
+import { initTelegramBot, syncTelegramBotConfig } from "./telegram-bot.js";
 
 dotenv.config();
 
@@ -15,40 +17,19 @@ const app = express();
 
 const PORT = process.env.PORT || 3000;
 
-const JACKETT_URL = process.env.JACKETT_URL;
-const JACKETT_URL_2 = process.env.JACKETT_URL_2;
-const API_KEY = process.env.JACKETT_API_KEY;
-const JACKETT_API_KEY_2 = process.env.JACKETT_API_KEY_2;
-const JACKETT_NAME = process.env.JACKETT_NAME;
-const JACKETT_NAME_2 = process.env.JACKETT_NAME_2;
-
-const PROWLARR_URL = process.env.PROWLARR_URL;
-const PROWLARR_URL_2 = process.env.PROWLARR_URL_2;
-const PROWLARR_API_KEY = process.env.PROWLARR_API_KEY;
-const PROWLARR_API_KEY_2 = process.env.PROWLARR_API_KEY_2;
-const PROWLARR_NAME = process.env.PROWLARR_NAME;
-const PROWLARR_NAME_2 = process.env.PROWLARR_NAME_2;
-const PROWLARR_ENABLED_2 = process.env.PROWLARR_ENABLED_2;
-const JACKETT_ENABLED_2 = process.env.JACKETT_ENABLED_2;
-const JACKETT_INDEXERS_2 = process.env.JACKETT_INDEXERS_2;
-
-// TorrentMonitor (отправка раздач в отслеживание)
-const TM_URL = process.env.TM_URL;
-const TM_API_KEY = process.env.TM_API_KEY;
-
-// Resolve backend URL/API key for a given source key.
+// Resolve backend URL/API key dynamically from process.env so UI settings apply immediately.
 // Source keys: "prowlarr", "prowlarr2", "jackett", "jackett2".
 function resolveBackend(backend) {
     const isEp2 = typeof backend === "string" && backend.endsWith("2");
     const base = isEp2 ? backend.slice(0, -1) : (backend || "prowlarr");
 
     // Prowlarr credentials (episode 1 or 2)
-    const pUrl = isEp2 ? (PROWLARR_URL_2 || PROWLARR_URL) : PROWLARR_URL;
-    const pKey = isEp2 ? (PROWLARR_API_KEY_2 || PROWLARR_API_KEY) : PROWLARR_API_KEY;
+    const pUrl = isEp2 ? (process.env.PROWLARR_URL_2 || process.env.PROWLARR_URL) : process.env.PROWLARR_URL;
+    const pKey = isEp2 ? (process.env.PROWLARR_API_KEY_2 || process.env.PROWLARR_API_KEY) : process.env.PROWLARR_API_KEY;
 
     // Jackett credentials (episode 1 or 2)
-    const jUrl = isEp2 ? (JACKETT_URL_2 || JACKETT_URL) : JACKETT_URL;
-    const jKey = isEp2 ? (JACKETT_API_KEY_2 || API_KEY) : API_KEY;
+    const jUrl = isEp2 ? (process.env.JACKETT_URL_2 || process.env.JACKETT_URL) : process.env.JACKETT_URL;
+    const jKey = isEp2 ? (process.env.JACKETT_API_KEY_2 || process.env.JACKETT_API_KEY) : process.env.JACKETT_API_KEY;
 
     // For /api/indexers the selected base's credentials are still returned as url/key
     const url = base === "prowlarr" ? pUrl : jUrl;
@@ -69,7 +50,9 @@ const HISTORY_LIMIT = 20;
 // Папка для сохранения .torrent-файлов (watch folder торрент-качалки).
 // В Docker монтируется отдельным томом (./torrents:/app/torrents) и задаётся через TORRENT_WATCH_DIR.
 // Локально по умолчанию — data/torrents.
-const TORRENT_WATCH_DIR = process.env.TORRENT_WATCH_DIR || path.join(DATA_DIR, "torrents");
+function getWatchDir() {
+    return process.env.TORRENT_WATCH_DIR || path.join(DATA_DIR, "torrents");
+}
 
 // =============================
 // STATIC FILES
@@ -143,6 +126,16 @@ function normalize(item) {
 
 function normalizeProwlarr(item) {
 
+    const rawMagnet = typeof item.magnetUrl === "string" ? item.magnetUrl.trim() : "";
+    const rawHash = typeof item.infoHash === "string" ? item.infoHash.trim() : "";
+    let magnet = "";
+
+    if (/^magnet:/i.test(rawMagnet)) {
+        magnet = rawMagnet;
+    } else if (/^[a-fA-F0-9]{40}$/.test(rawHash) || /^[A-Z2-7]{32}$/i.test(rawHash)) {
+        magnet = buildMagnetLink({ infoHash: rawHash, name: item.title || "" });
+    }
+
     return {
 
         title: item.title,
@@ -161,7 +154,7 @@ function normalizeProwlarr(item) {
 
         publishDate: item.publishDate || null,
 
-        magnet: item.magnetUrl || item.downloadUrl || "",
+        magnet,
 
         torrent: item.downloadUrl || "",
 
@@ -176,6 +169,237 @@ function normalizeProwlarr(item) {
         }).filter(Boolean).join(", ") : "",
         tags: []
     };
+}
+
+// =============================
+// MAGNET LINK CONVERSION
+// =============================
+
+const PUBLIC_TRACKERS = [
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://tracker.moeking.me:6969/announce",
+    "http://retracker.lanta.me:2710/announce",
+    "udp://tracker.dler.org:6969/announce"
+];
+
+const MAGNET_CACHE_MAX = 1000;
+const magnetCache = new Map();
+
+function getCachedMagnet(url) {
+    return magnetCache.get(url) || null;
+}
+
+function setCachedMagnet(url, magnet) {
+    if (!url || !magnet) return;
+    if (magnetCache.size >= MAGNET_CACHE_MAX) {
+        const oldestKey = magnetCache.keys().next().value;
+        magnetCache.delete(oldestKey);
+    }
+    magnetCache.set(url, magnet);
+}
+
+function buildMagnetLink({ infoHash, name = "", trackers = [] }) {
+    const hash = String(infoHash || "").trim().toLowerCase();
+    if (!hash) return "";
+
+    const parts = [`magnet:?xt=urn:btih:${hash}`];
+    if (name && String(name).trim()) {
+        parts.push(`dn=${encodeURIComponent(String(name).trim())}`);
+    }
+
+    const seen = new Set();
+    for (const tr of [...trackers, ...PUBLIC_TRACKERS]) {
+        const s = typeof tr === "string" ? tr.trim() : "";
+        if (!s || seen.has(s)) continue;
+        seen.add(s);
+        parts.push(`tr=${encodeURIComponent(s)}`);
+    }
+
+    return parts.join("&");
+}
+
+function decodeBencodeValue(buf, offset, captureInfo = false) {
+    if (offset >= buf.length) throw new Error("Unexpected EOF in bencode");
+    const ch = buf[offset];
+
+    // Integer: i<num>e
+    if (ch === 0x69) {
+        const end = buf.indexOf(0x65, offset + 1);
+        if (end === -1) throw new Error("Unterminated bencode integer");
+        const num = Number(buf.subarray(offset + 1, end).toString("ascii"));
+        return { value: num, next: end + 1 };
+    }
+
+    // List: l...e
+    if (ch === 0x6c) {
+        let pos = offset + 1;
+        const list = [];
+        while (pos < buf.length && buf[pos] !== 0x65) {
+            const item = decodeBencodeValue(buf, pos, false);
+            list.push(item.value);
+            pos = item.next;
+        }
+        if (pos >= buf.length) throw new Error("Unterminated bencode list");
+        return { value: list, next: pos + 1 };
+    }
+
+    // Dict: d...e
+    if (ch === 0x64) {
+        let pos = offset + 1;
+        const dict = {};
+        let infoSlice = null;
+        while (pos < buf.length && buf[pos] !== 0x65) {
+            const keyRes = decodeBencodeValue(buf, pos, false);
+            const key = Buffer.isBuffer(keyRes.value)
+                ? keyRes.value.toString("utf8")
+                : String(keyRes.value);
+            const valStart = keyRes.next;
+            const valRes = decodeBencodeValue(buf, valStart, false);
+            if (captureInfo && key === "info") {
+                infoSlice = buf.subarray(valStart, valRes.next);
+            }
+            dict[key] = valRes.value;
+            pos = valRes.next;
+        }
+        if (pos >= buf.length) throw new Error("Unterminated bencode dict");
+        return { value: dict, next: pos + 1, infoSlice };
+    }
+
+    // Byte string: <len>:<bytes>
+    const colon = buf.indexOf(0x3a, offset);
+    if (colon === -1) throw new Error("Invalid bencode string");
+    const len = Number(buf.subarray(offset, colon).toString("ascii"));
+    if (!Number.isFinite(len) || len < 0) throw new Error("Invalid bencode string length");
+    const start = colon + 1;
+    const end = start + len;
+    if (end > buf.length) throw new Error("Truncated bencode string");
+    return { value: buf.subarray(start, end), next: end };
+}
+
+function parseTorrentBuffer(buf, fallbackTitle = "") {
+    if (!Buffer.isBuffer(buf) || buf.length < 8 || buf[0] !== 0x64) {
+        throw new Error("Not a valid bencoded torrent");
+    }
+
+    const root = decodeBencodeValue(buf, 0, true);
+    if (!root.infoSlice || root.infoSlice.length === 0) {
+        throw new Error("Missing info dictionary in torrent");
+    }
+
+    const infoHash = crypto.createHash("sha1").update(root.infoSlice).digest("hex");
+    const dict = root.value || {};
+    const info = dict.info || {};
+
+    let name = "";
+    if (Buffer.isBuffer(info["name.utf-8"])) {
+        name = info["name.utf-8"].toString("utf8");
+    } else if (Buffer.isBuffer(info.name)) {
+        name = info.name.toString("utf8");
+    } else {
+        name = fallbackTitle || "";
+    }
+
+    const trackers = [];
+    if (Buffer.isBuffer(dict.announce)) {
+        trackers.push(dict.announce.toString("utf8"));
+    }
+    if (Array.isArray(dict["announce-list"])) {
+        for (const tier of dict["announce-list"]) {
+            if (Array.isArray(tier)) {
+                for (const tr of tier) {
+                    if (Buffer.isBuffer(tr)) trackers.push(tr.toString("utf8"));
+                }
+            } else if (Buffer.isBuffer(tier)) {
+                trackers.push(tier.toString("utf8"));
+            }
+        }
+    }
+
+    return buildMagnetLink({ infoHash, name, trackers });
+}
+
+async function resolveUrlToMagnet(url, title = "") {
+    const raw = typeof url === "string" ? url.trim() : "";
+    if (!raw) return { magnet: "", resolved: false };
+
+    if (/^magnet:/i.test(raw)) {
+        return { magnet: raw, resolved: true };
+    }
+
+    if (!/^https?:\/\//i.test(raw)) {
+        return { magnet: raw, resolved: false };
+    }
+
+    const cached = getCachedMagnet(raw);
+    if (cached) {
+        return { magnet: cached, resolved: true };
+    }
+
+    try {
+        let currentUrl = raw;
+        let buf = null;
+
+        for (let i = 0; i < 6; i++) {
+            const resp = await axios.get(currentUrl, {
+                responseType: "arraybuffer",
+                timeout: 15000,
+                maxRedirects: 0,
+                headers: { "User-Agent": "TorrentSearch/1.0" },
+                validateStatus: (s) => s >= 200 && s < 400
+            });
+
+            if (resp.status >= 300 && resp.status < 400) {
+                const loc = resp.headers && resp.headers.location;
+                if (!loc) break;
+                if (/^magnet:/i.test(loc)) {
+                    setCachedMagnet(raw, loc);
+                    return { magnet: loc, resolved: true };
+                }
+                currentUrl = new URL(loc, currentUrl).toString();
+                continue;
+            }
+
+            buf = Buffer.from(resp.data);
+            break;
+        }
+
+        if (buf) {
+            const magnet = parseTorrentBuffer(buf, title);
+            if (magnet) {
+                setCachedMagnet(raw, magnet);
+                return { magnet, resolved: true };
+            }
+        }
+    } catch (err) {
+        console.warn("[magnet] Не удалось сконвертировать ссылку:", err.message);
+    }
+
+    return { magnet: raw, resolved: false };
+}
+
+async function resolveResultsMagnets(results, concurrency = 5) {
+    if (!Array.isArray(results) || results.length === 0) return results;
+
+    const queue = results.filter(item => !item.magnet && item.torrent);
+    let idx = 0;
+
+    const worker = async () => {
+        while (idx < queue.length) {
+            const item = queue[idx++];
+            const res = await resolveUrlToMagnet(item.torrent, item.title);
+            if (res.resolved && res.magnet) {
+                item.magnet = res.magnet;
+            }
+        }
+    };
+
+    const workers = Array.from({ length: Math.min(concurrency, queue.length) }, worker);
+    await Promise.all(workers);
+    return results;
 }
 
 // =============================
@@ -291,7 +515,7 @@ function parseIndexerErrors(raw) {
     return out;
 }
 
-async function searchSingleIndexer(query, indexerId, categoryList = [], pUrl = PROWLARR_URL, pKey = PROWLARR_API_KEY) {
+async function searchSingleIndexer(query, indexerId, categoryList = [], pUrl = process.env.PROWLARR_URL, pKey = process.env.PROWLARR_API_KEY) {
 
     const searchUrl = new URL(`${pUrl}/api/v1/search`);
     searchUrl.searchParams.set("apikey", pKey);
@@ -313,15 +537,17 @@ async function searchSingleIndexer(query, indexerId, categoryList = [], pUrl = P
 
 async function warmupProwlarr() {
 
-    if (!PROWLARR_URL || !PROWLARR_API_KEY) return;
+    const pUrl = process.env.PROWLARR_URL;
+    const pKey = process.env.PROWLARR_API_KEY;
+    if (!pUrl || !pKey) return;
 
     console.log("[warmup] Prowlarr предварительный прогрев...");
 
     try {
 
         // 1. Запрашиваем список индексаторов (инициализация соединения)
-        const parsed = new URL(`${PROWLARR_URL}/api/v1/indexer`);
-        parsed.searchParams.set("apikey", PROWLARR_API_KEY);
+        const parsed = new URL(`${pUrl}/api/v1/indexer`);
+        parsed.searchParams.set("apikey", pKey);
 
         const idxResponse = await axios.get(parsed.toString(), { timeout: 10000 });
 
@@ -333,8 +559,8 @@ async function warmupProwlarr() {
         }
 
         // 2. Лёгкий тестовый поисковый запрос для прогрева кэша
-        const searchUrl = new URL(`${PROWLARR_URL}/api/v1/search`);
-        searchUrl.searchParams.set("apikey", PROWLARR_API_KEY);
+        const searchUrl = new URL(`${pUrl}/api/v1/search`);
+        searchUrl.searchParams.set("apikey", pKey);
         searchUrl.searchParams.set("query", "test");
 
         await axios.get(searchUrl.toString(), { timeout: 15000 });
@@ -357,14 +583,15 @@ async function warmupProwlarr() {
 
 app.get("/api/categories", async (req, res) => {
 
-    if (!PROWLARR_URL || !PROWLARR_API_KEY) {
+    const rb = resolveBackend(req.query.backend || "prowlarr");
+    if (!rb.pUrl || !rb.pKey) {
         return res.json([]);
     }
 
     try {
 
-        const parsed = new URL(`${PROWLARR_URL}/api/v1/indexer`);
-        parsed.searchParams.set("apikey", PROWLARR_API_KEY);
+        const parsed = new URL(`${rb.pUrl}/api/v1/indexer`);
+        parsed.searchParams.set("apikey", rb.pKey);
 
         const response = await axios.get(parsed.toString(), { timeout: 10000 });
 
@@ -408,13 +635,12 @@ app.get("/api/categories", async (req, res) => {
 // INDEXERS API
 // =============================
 
-app.get("/api/indexers", async (req, res) => {
+async function getIndexersList(backend = "") {
 
-    const backend = req.query.backend || "";
     const rb = resolveBackend(backend);
 
     // 1. Если выбран Prowlarr (или Prowlarr настроен и не выбран Jackett)
-    if (backend !== "jackett" && rb.url && rb.key) {
+    if (rb.base !== "jackett" && rb.url && rb.key) {
 
         try {
 
@@ -438,7 +664,7 @@ app.get("/api/indexers", async (req, res) => {
 
             setProwlarrIndexerMap(data);
 
-            return res.json(indexers);
+            return indexers;
 
         } catch (error) {
 
@@ -449,8 +675,8 @@ app.get("/api/indexers", async (req, res) => {
     }
 
     // Если был явно выбран Prowlarr — не падаем на Jackett
-    if (backend === "prowlarr" || backend === "prowlarr2") {
-        return res.json([]);
+    if (rb.base === "prowlarr") {
+        return [];
     }
 
     // 2. Fallback на Jackett
@@ -486,7 +712,7 @@ app.get("/api/indexers", async (req, res) => {
                 icon: ""
             }));
 
-        return res.json(indexers);
+        return indexers;
 
     }
 
@@ -537,6 +763,26 @@ app.get("/api/indexers", async (req, res) => {
 
     }
 
+    return indexers;
+
+}
+
+function getAvailableBackends() {
+    const defs = [
+        { key: "prowlarr", en: "PROWLARR_ENABLED", url: "PROWLARR_URL", api: "PROWLARR_API_KEY", name: "PROWLARR_NAME", defName: "Prowlarr" },
+        { key: "prowlarr2", en: "PROWLARR_ENABLED_2", url: "PROWLARR_URL_2", api: "PROWLARR_API_KEY_2", name: "PROWLARR_NAME_2", defName: "Prowlarr 2" },
+        { key: "jackett", en: "JACKETT_ENABLED", url: "JACKETT_URL", api: "JACKETT_API_KEY", name: "JACKETT_NAME", defName: "Jackett" },
+        { key: "jackett2", en: "JACKETT_ENABLED_2", url: "JACKETT_URL_2", api: "JACKETT_API_KEY_2", name: "JACKETT_NAME_2", defName: "Jackett 2" }
+    ];
+    return defs
+        .filter(d => (process.env[d.en] === "true" || process.env[d.en] === "1") && process.env[d.url] && process.env[d.api])
+        .map(d => ({ key: d.key, name: (process.env[d.name] || "").trim() || d.defName }));
+}
+
+app.get("/api/indexers", async (req, res) => {
+
+    const backend = req.query.backend || "";
+    const indexers = await getIndexersList(backend);
     res.json(indexers);
 
 });
@@ -594,20 +840,24 @@ function fetchWithCookie(url, apikey) {
 // SEARCH API
 // =============================
 
-app.get("/api/search", async (req, res) => {
+async function executeSearch({ query, backend = "", trackers = "", categories = "", resolveMagnets = false }) {
 
-    const query = (req.query.q || "").trim();
+    const q = String(query || "").trim();
+    if (!q) return { results: [], errors: [] };
 
-    if (!query) {
-        return res.json([]);
-    }
+    const { base, pUrl, pKey, jUrl, jKey } = resolveBackend(backend);
 
-    const backend = req.query.backend || "";
-    const { base, ep, pUrl, pKey, jUrl, jKey } = resolveBackend(backend);
+    const finalize = async (resultsList) => {
+        if (resolveMagnets && Array.isArray(resultsList) && resultsList.length > 0) {
+            await resolveResultsMagnets(resultsList);
+        }
+        return { results: resultsList, errors: searchErrors };
+    };
 
-    const trackers = (req.query.trackers || "").trim();
-
-    const trackerList = trackers ? trackers.split(",").map(s => s.trim()).filter(Boolean) : [];
+    const trackerStr = String(trackers || "").trim();
+    const trackerList = trackerStr ? trackerStr.split(",").map(s => s.trim()).filter(Boolean) : [];
+    const catStr = String(categories || "").trim();
+    const categoryList = catStr ? catStr.split(",").map(s => s.trim()).filter(Boolean) : [];
 
     // Собираем ошибки трекеров, чтобы показать пользователю, что именно не сработало
     const searchErrors = [];
@@ -621,7 +871,7 @@ app.get("/api/search", async (req, res) => {
     };
 
     // 1. Если выбран Prowlarr (или Prowlarr настроен и не выбран Jackett)
-    if (backend !== "jackett" && pUrl && pKey) {
+    if (base !== "jackett" && pUrl && pKey) {
 
         // Шаг 1 — Быстрый массовый запрос (fast path)
         let fastResults = null;
@@ -629,17 +879,14 @@ app.get("/api/search", async (req, res) => {
 
             const searchUrl = new URL(`${pUrl}/api/v1/search`);
             searchUrl.searchParams.set("apikey", pKey);
-            searchUrl.searchParams.set("query", query);
+            searchUrl.searchParams.set("query", q);
 
             if (trackerList.length > 0) {
                 trackerList.forEach(id => searchUrl.searchParams.append("indexerIds", id));
             }
 
-            const categories = (req.query.categories || "").trim();
-            if (categories) {
-                categories.split(",").map(s => s.trim()).filter(Boolean).forEach(cid => {
-                    searchUrl.searchParams.append("categories", cid);
-                });
+            if (categoryList.length > 0) {
+                categoryList.forEach(cid => searchUrl.searchParams.append("categories", cid));
             }
 
             const response = await axios.get(searchUrl.toString(), { timeout: 60000 });
@@ -697,7 +944,7 @@ app.get("/api/search", async (req, res) => {
         }
 
         if (fastResults) {
-            return res.json({ results: fastResults, errors: searchErrors });
+            return await finalize(fastResults);
         }
 
         // Шаг 2 — Fault-tolerant fallback: индивидуальные запросы к каждому трекеру
@@ -707,11 +954,8 @@ app.get("/api/search", async (req, res) => {
 
             try {
 
-                const categories = (req.query.categories || "").trim();
-                const categoryList = categories ? categories.split(",").map(s => s.trim()).filter(Boolean) : [];
-
                 const promises = trackerList.map(id =>
-                    searchSingleIndexer(query, id, categoryList, pUrl, pKey)
+                    searchSingleIndexer(q, id, categoryList, pUrl, pKey)
                         .catch(err => {
                             const name = prowlarrIndexerMap.get(String(id)) || id;
                             console.warn("[search] Запрос к трекеру не удался:", name, "-", err?.message || "неизвестная ошибка");
@@ -738,7 +982,7 @@ app.get("/api/search", async (req, res) => {
 
                     allResults.sort((a, b) => b.seeders - a.seeders);
 
-                    return res.json({ results: allResults, errors: searchErrors });
+                    return await finalize(allResults);
 
                 }
 
@@ -756,13 +1000,11 @@ app.get("/api/search", async (req, res) => {
 
     // Если был явно выбран Prowlarr — не падаем на Jackett
     if (base === "prowlarr") {
-        return res.json({ results: [], errors: searchErrors });
+        return { results: [], errors: searchErrors };
     }
 
     // 2. Fallback на Jackett
-    // Если backend явно jackett — используем выбранные трекеры как есть
-    // Если сюда попали после Prowlarr (backend пустой) — очищаем ID, т.к. у Prowlarr они числовые
-    const jackettTrackerList = (backend === "jackett" || !pUrl || !pKey)
+    const jackettTrackerList = (base === "jackett" || !pUrl || !pKey)
         ? trackerList
         : [];
 
@@ -771,31 +1013,31 @@ app.get("/api/search", async (req, res) => {
         let allResults = [];
 
         if (jackettTrackerList.length === 0) {
-            // Поиск по всем индексаторам
             const response = await axios.get(
                 `${jUrl}/api/v2.0/indexers/all/results`,
-                { params: { apikey: jKey, Query: query }, timeout: 30000 }
+                { params: { apikey: jKey, Query: q }, timeout: 30000 }
             );
             allResults = response.data.Results || [];
 
         } else if (jackettTrackerList.length === 1) {
 
             console.log("[search] Searching SINGLE indexer: %s", jackettTrackerList[0]);
-            // Поиск по одному индексатору
             const response = await axios.get(
                 `${jUrl}/api/v2.0/indexers/${jackettTrackerList[0]}/results`,
-                { params: { apikey: jKey, Query: query }, timeout: 30000 }
+                { params: { apikey: jKey, Query: q }, timeout: 30000 }
             );
             allResults = response.data.Results || [];
 
         } else {
 
-            // Поиск по нескольким индексаторам — параллельные запросы
             const requests = jackettTrackerList.map(id =>
                 axios.get(
                     `${jUrl}/api/v2.0/indexers/${id}/results`,
-                    { params: { apikey: jKey, Query: query }, timeout: 30000 }
-                ).then(r => r.data.Results || []).catch(() => [])
+                    { params: { apikey: jKey, Query: q }, timeout: 30000 }
+                ).then(r => r.data.Results || []).catch(err => {
+                    addError(id, err);
+                    return [];
+                })
             );
             const nested = await Promise.all(requests);
             for (const arr of nested) {
@@ -808,7 +1050,7 @@ app.get("/api/search", async (req, res) => {
             .map(normalize)
             .sort((a, b) => b.seeders - a.seeders);
 
-        res.json({ results, errors: searchErrors });
+        return await finalize(results);
 
     }
     catch (error) {
@@ -828,12 +1070,38 @@ app.get("/api/search", async (req, res) => {
 
         console.error("=========================\n");
 
-        const errMsg = summarizeError(error, "Jackett не ответил");
+        const err = new Error(summarizeError(error, "Jackett не ответил"));
+        err.searchErrors = searchErrors;
+        throw err;
 
-        res.status(500).json({
+    }
+
+}
+
+app.get("/api/search", async (req, res) => {
+
+    const query = (req.query.q || "").trim();
+
+    if (!query) {
+        return res.json([]);
+    }
+
+    const backend = req.query.backend || "";
+    const trackers = (req.query.trackers || "").trim();
+    const categories = (req.query.categories || "").trim();
+    const resolveMagnets = req.query.resolveMagnets === "1" || req.query.resolveMagnets === "true";
+
+    try {
+
+        const payload = await executeSearch({ query, backend, trackers, categories, resolveMagnets });
+        return res.json(payload);
+
+    } catch (error) {
+
+        return res.status(500).json({
             error: true,
-            message: errMsg,
-            errors: searchErrors
+            message: error.message || "Ошибка поиска",
+            errors: error.searchErrors || []
         });
 
     }
@@ -1023,7 +1291,7 @@ app.get("/api/settings", (req, res) => {
 
         const settings = {};
 
-        const sensitiveKeys = ["API_KEY", "KEY"];
+        const sensitiveKeys = ["API_KEY", "KEY", "TOKEN"];
 
         content.split("\n").forEach(line => {
 
@@ -1056,6 +1324,74 @@ app.get("/api/settings", (req, res) => {
 });
 
 
+function updateEnvSettings(newValues) {
+
+    const envPath = path.join(__dirname, ".env");
+
+    let content = "";
+
+    try {
+
+        content = fs.readFileSync(envPath, "utf-8");
+
+    } catch (_) {
+
+        content = "";
+
+    }
+
+    const lines = content.split("\n");
+
+    const updated = new Set();
+
+    const result = lines.map(line => {
+
+        const trimmed = line.trim();
+
+        if (!trimmed || trimmed.startsWith("#")) return line;
+
+        const eqIdx = trimmed.indexOf("=");
+
+        if (eqIdx === -1) return line;
+
+        const key = trimmed.substring(0, eqIdx).trim();
+
+        if (key in newValues) {
+
+            updated.add(key);
+
+            return `${key}=${newValues[key]}`;
+
+        }
+
+        return line;
+
+    });
+
+    for (const [key, value] of Object.entries(newValues)) {
+
+        if (!updated.has(key)) {
+
+            result.push(`${key}=${value}`);
+
+        }
+
+    }
+
+    fs.writeFileSync(envPath, result.join("\n") + "\n", "utf-8");
+
+    for (const [key, value] of Object.entries(newValues)) {
+
+        process.env[key] = String(value);
+
+    }
+
+    magnetCache.clear();
+    prowlarrIndexerMap.clear();
+    syncTelegramBotConfig();
+
+}
+
 // Write updated .env file (preserves comments and structure)
 app.post("/api/settings", (req, res) => {
 
@@ -1069,71 +1405,9 @@ app.post("/api/settings", (req, res) => {
 
         }
 
-        const envPath = path.join(__dirname, ".env");
+        updateEnvSettings(newValues);
 
-        let content = "";
-
-        try {
-
-            content = fs.readFileSync(envPath, "utf-8");
-
-        } catch (_) {
-
-            content = "";
-
-        }
-
-        const lines = content.split("\n");
-
-        const updated = new Set();
-
-        const result = lines.map(line => {
-
-            const trimmed = line.trim();
-
-            if (!trimmed || trimmed.startsWith("#")) return line;
-
-            const eqIdx = trimmed.indexOf("=");
-
-            if (eqIdx === -1) return line;
-
-            const key = trimmed.substring(0, eqIdx).trim();
-
-            if (key in newValues) {
-
-                updated.add(key);
-
-                return `${key}=${newValues[key]}`;
-
-            }
-
-            return line;
-
-        });
-
-        // Append new keys not yet in file
-
-        for (const [key, value] of Object.entries(newValues)) {
-
-            if (!updated.has(key)) {
-
-                result.push(`${key}=${value}`);
-
-            }
-
-        }
-
-        fs.writeFileSync(envPath, result.join("\n") + "\n", "utf-8");
-
-        // Update process.env in-memory for immediate effect on some vars
-
-        for (const [key, value] of Object.entries(newValues)) {
-
-            process.env[key] = value;
-
-        }
-
-        res.json({ ok: true, message: "Настройки сохранены в .env. Некоторые изменения требуют перезапуска сервера." });
+        res.json({ ok: true, message: "Настройки сохранены и применены" });
 
     } catch (err) {
 
@@ -1152,7 +1426,10 @@ app.post("/api/settings", (req, res) => {
 
 app.get("/api/tm/torrents", async (req, res) => {
 
-    if (!TM_URL || !TM_API_KEY) {
+    const tmUrl = process.env.TM_URL;
+    const tmKey = process.env.TM_API_KEY;
+
+    if (!tmUrl || !tmKey) {
 
         return res.status(503).json({ ok: false, message: "TorrentMonitor не настроен (TM_URL / TM_API_KEY в .env)" });
 
@@ -1160,9 +1437,9 @@ app.get("/api/tm/torrents", async (req, res) => {
 
     try {
 
-        const tmRes = await axios.get(`${TM_URL.replace(/\/+$/, "")}/api/torrents`, {
+        const tmRes = await axios.get(`${tmUrl.replace(/\/+$/, "")}/api/torrents`, {
 
-            headers: { Authorization: `Bearer ${TM_API_KEY}` },
+            headers: { Authorization: `Bearer ${tmKey}` },
 
             timeout: 15000,
 
@@ -1196,7 +1473,10 @@ app.get("/api/tm/torrents", async (req, res) => {
 
 app.post("/api/tm/torrents", async (req, res) => {
 
-    if (!TM_URL || !TM_API_KEY) {
+    const tmUrl = process.env.TM_URL;
+    const tmKey = process.env.TM_API_KEY;
+
+    if (!tmUrl || !tmKey) {
 
         return res.status(503).json({ ok: false, message: "TorrentMonitor не настроен (TM_URL / TM_API_KEY в .env)" });
 
@@ -1222,11 +1502,11 @@ app.post("/api/tm/torrents", async (req, res) => {
 
         }
 
-        const tmRes = await axios.post(`${TM_URL.replace(/\/+$/, "")}/api/torrents`, body, {
+        const tmRes = await axios.post(`${tmUrl.replace(/\/+$/, "")}/api/torrents`, body, {
 
             headers: {
 
-                Authorization: `Bearer ${TM_API_KEY}`,
+                Authorization: `Bearer ${tmKey}`,
 
                 "Content-Type": "application/json"
 
@@ -1274,6 +1554,121 @@ app.post("/api/tm/torrents", async (req, res) => {
 // SAVE .TORRENT INTO WATCH FOLDER (торрент-качалка)
 // =============================
 
+// Скачивание и валидация .torrent-файла по ссылке (с ручной обработкой редиректов)
+async function fetchTorrentBuffer(url) {
+    let currentUrl = url;
+    let buf = null;
+
+    for (let i = 0; i < 6; i++) {
+        const dl = await axios.get(currentUrl, {
+            responseType: "arraybuffer",
+            timeout: 30000,
+            maxRedirects: 0,
+            headers: { "User-Agent": "TorrentSearch/1.0" },
+            validateStatus: (s) => s >= 200 && s < 400
+        });
+
+        if (dl.status >= 300 && dl.status < 400) {
+            const loc = dl.headers && dl.headers.location;
+            if (!loc) {
+                return { ok: false, status: 502, message: "Редирект без Location" };
+            }
+            if (/^magnet:/i.test(loc)) {
+                return {
+                    ok: false,
+                    status: 422,
+                    code: "magnet",
+                    magnet: loc,
+                    message: "Трекер отдаёт magnet-ссылку, а не .torrent файл (в Prowlarr для этого индексатора включены magnet-ссылки). Добавьте раздачу в качалку через кнопку magnet, либо отключите magnet-ссылки в Prowlarr."
+                };
+            }
+            currentUrl = new URL(loc, currentUrl).toString();
+            continue;
+        }
+
+        buf = Buffer.from(dl.data);
+        break;
+    }
+
+    if (!buf) {
+        return { ok: false, status: 502, message: "Не удалось получить данные по ссылке" };
+    }
+
+    if (buf.length > 0 && buf.length < 2048) {
+        const head = buf.slice(0, 2048).toString("utf8").toLowerCase();
+        if (head.includes("invalid torrent file") || (head.includes("<error") && head.includes("description"))) {
+            return {
+                ok: false,
+                status: 502,
+                message: "Индексатор не отдал .torrent файл (ошибка Prowlarr: Invalid torrent file contents). Проверьте аккаунт/сессию индексатора в Prowlarr."
+            };
+        }
+    }
+
+    if (buf.length < 8 || buf[0] !== 0x64 || buf.indexOf(Buffer.from("4:info")) === -1) {
+        return { ok: false, status: 400, message: "По ссылке получен не .torrent файл" };
+    }
+
+    return { ok: true, buf };
+}
+
+function formatTorrentDownloadError(err) {
+    let msg = "Не удалось скачать .torrent: " + summarizeError(err, "ошибка загрузки");
+
+    if (err && err.response) {
+        const status = err.response.status;
+        const data = Buffer.isBuffer(err.response.data)
+            ? err.response.data.toString("utf8")
+            : String(err.response.data || "");
+        const loc = String((err.response.headers && err.response.headers.location) || "");
+
+        if (status === 500 && /invalid torrent file/i.test(data)) {
+            msg = "Индексатор не отдал .torrent файл (ошибка Prowlarr: Invalid torrent file contents). Проверьте аккаунт/сессию индексатора в Prowlarr.";
+        } else if (/^magnet:/i.test(loc)) {
+            msg = "Трекер отдаёт magnet-ссылку, а не .torrent файл. Добавьте раздачу в качалку через кнопку magnet, либо отключите magnet-ссылки в Prowlarr для этого индексатора.";
+        } else if (status >= 400) {
+            msg = "Сервис скачивания вернул ошибку HTTP " + status + ". Проверьте индексатор в Prowlarr (возможно, требуется вход или обновление сессии).";
+        }
+    } else if (err && err.message && /magnet/i.test(err.message)) {
+        msg = "Трекер отдаёт magnet-ссылку, а не .torrent файл. Добавьте раздачу в качалку через кнопку magnet, либо отключите magnet-ссылки в Prowlarr для этого индексатора.";
+    }
+
+    return msg;
+}
+
+app.get("/api/torrents/download", async (req, res) => {
+    const url = req.query && req.query.url;
+    const title = req.query && req.query.title;
+
+    if (!url || typeof url !== "string" || !/^https?:\/\//i.test(url)) {
+        return res.status(400).json({ ok: false, message: "Неверная ссылка на .torrent" });
+    }
+
+    const filename = sanitizeFilename(title);
+
+    try {
+        const result = await fetchTorrentBuffer(url);
+        if (!result.ok) {
+            return res.status(result.status || 502).json({
+                ok: false,
+                code: result.code,
+                magnet: result.magnet,
+                message: result.message
+            });
+        }
+
+        res.setHeader("Content-Type", "application/x-bittorrent");
+        res.setHeader(
+            "Content-Disposition",
+            `attachment; filename="torrent.torrent"; filename*=UTF-8''${encodeURIComponent(filename)}`
+        );
+        return res.send(result.buf);
+    } catch (err) {
+        console.error("GET /api/torrents/download error:", err.message);
+        return res.status(502).json({ ok: false, message: formatTorrentDownloadError(err) });
+    }
+});
+
 app.post("/api/torrents/save", async (req, res) => {
 
     const url = req.body && req.body.url;
@@ -1290,106 +1685,24 @@ app.post("/api/torrents/save", async (req, res) => {
 
     try {
 
-        // Папка должна существовать — создаём при необходимости
-        await fsp.mkdir(TORRENT_WATCH_DIR, { recursive: true });
-
-        // Качаем, следуя редиректам вручную — чтобы поймать magnet-редиректы
-        // (Prowlarr для некоторых индексаторов, напр. RuTracker, отдаёт 301 на
-        //  magnet: вместо .torrent-файла — тогда скачать файл нельзя).
-        let currentUrl = url;
-        let buf = null;
-
-        for (let i = 0; i < 6; i++) {
-
-            const dl = await axios.get(currentUrl, {
-
-                responseType: "arraybuffer",
-
-                timeout: 30000,
-
-                maxRedirects: 0,          // редиректы обрабатываем сами
-
-                headers: { "User-Agent": "TorrentSearch/1.0" },
-
-                validateStatus: (s) => s >= 200 && s < 400
-
+        const result = await fetchTorrentBuffer(url);
+        if (!result.ok) {
+            return res.status(result.status || 502).json({
+                ok: false,
+                code: result.code,
+                magnet: result.magnet,
+                message: result.message
             });
-
-            if (dl.status >= 300 && dl.status < 400) {
-
-                const loc = dl.headers && dl.headers.location;
-
-                if (!loc) {
-
-                    return res.status(502).json({ ok: false, message: "Редирект без Location" });
-
-                }
-
-                if (/^magnet:/i.test(loc)) {
-
-                    return res.status(422).json({
-
-                        ok: false,
-
-                        code: "magnet",
-
-                        magnet: loc,
-
-                        message: "Трекер отдаёт magnet-ссылку, а не .torrent файл (в Prowlarr для этого индексатора включены magnet-ссылки). Добавьте раздачу в качалку через кнопку magnet, либо отключите magnet-ссылки в Prowlarr."
-
-                    });
-
-                }
-
-                currentUrl = new URL(loc, currentUrl).toString();
-
-                continue;
-
-            }
-
-            buf = Buffer.from(dl.data);
-
-            break;
-
         }
 
-        if (!buf) {
+        const watchDir = getWatchDir();
+        await fsp.mkdir(watchDir, { recursive: true });
 
-            return res.status(502).json({ ok: false, message: "Не удалось получить данные по ссылке" });
+        const filePath = uniqueWatchPath(path.join(watchDir, filename));
 
-        }
+        await fsp.writeFile(filePath, result.buf);
 
-        // Индексатор/Prowlarr мог вернуть страницу-ошибку (например, XML <error code="500" ...>)
-        if (buf.length > 0 && buf.length < 2048) {
-
-            const head = buf.slice(0, 2048).toString("utf8").toLowerCase();
-
-            if (head.includes("invalid torrent file") || (head.includes("<error") && head.includes("description"))) {
-
-                return res.status(502).json({
-
-                    ok: false,
-
-                    message: "Индексатор не отдал .torrent файл (ошибка Prowlarr: Invalid torrent file contents). Проверьте аккаунт/сессию индексатора в Prowlarr."
-
-                });
-
-            }
-
-        }
-
-        // Проверка, что это валидный .torrent (bencoded-словарь: начинается с 'd', содержит 4:info)
-        if (buf.length < 8 || buf[0] !== 0x64 || buf.indexOf(Buffer.from("4:info")) === -1) {
-
-            return res.status(400).json({ ok: false, message: "По ссылке получен не .torrent файл" });
-
-        }
-
-        const filePath = uniqueWatchPath(path.join(TORRENT_WATCH_DIR, filename));
-
-        await fsp.writeFile(filePath, buf);
-
-        console.log(`[watch] Сохранён .torrent: ${path.basename(filePath)} (${buf.length} байт)`);
+        console.log(`[watch] Сохранён .torrent: ${path.basename(filePath)} (${result.buf.length} байт)`);
 
         return res.json({
 
@@ -1405,44 +1718,35 @@ app.post("/api/torrents/save", async (req, res) => {
 
         console.error("POST /api/torrents/save error:", err.message);
 
-        // Разбираем типичные ошибки понятным текстом
-        let msg = "Не удалось скачать .torrent: " + summarizeError(err, "ошибка загрузки");
-
-        if (err && err.response) {
-
-            const status = err.response.status;
-
-            const data = Buffer.isBuffer(err.response.data)
-                ? err.response.data.toString("utf8")
-                : String(err.response.data || "");
-
-            const loc = String((err.response.headers && err.response.headers.location) || "");
-
-            if (status === 500 && /invalid torrent file/i.test(data)) {
-
-                msg = "Индексатор не отдал .torrent файл (ошибка Prowlarr: Invalid torrent file contents). Проверьте аккаунт/сессию индексатора в Prowlarr.";
-
-            } else if (/^magnet:/i.test(loc)) {
-
-                msg = "Трекер отдаёт magnet-ссылку, а не .torrent файл. Добавьте раздачу в качалку через кнопку magnet, либо отключите magnet-ссылки в Prowlarr для этого индексатора.";
-
-            } else if (status >= 400) {
-
-                msg = "Сервис скачивания вернул ошибку HTTP " + status + ". Проверьте индексатор в Prowlarr (возможно, требуется вход или обновление сессии).";
-
-            }
-
-        } else if (err && err.message && /magnet/i.test(err.message)) {
-
-            msg = "Трекер отдаёт magnet-ссылку, а не .torrent файл. Добавьте раздачу в качалку через кнопку magnet, либо отключите magnet-ссылки в Prowlarr для этого индексатора.";
-
-        }
-
-        return res.status(502).json({ ok: false, message: msg });
+        return res.status(502).json({ ok: false, message: formatTorrentDownloadError(err) });
 
     }
 
 });
+
+// =============================
+// RESOLVE MAGNET LINK (on-demand)
+// =============================
+
+async function handleMagnetRequest(req, res) {
+    const rawUrl = (req.method === "GET" ? req.query.url : req.body?.url) || "";
+    const title = (req.method === "GET" ? req.query.title : req.body?.title) || "";
+
+    if (!rawUrl || typeof rawUrl !== "string") {
+        return res.status(400).json({ ok: false, message: "Не передан параметр url" });
+    }
+
+    const result = await resolveUrlToMagnet(rawUrl, title);
+
+    return res.json({
+        ok: result.resolved,
+        magnet: result.magnet,
+        resolved: result.resolved
+    });
+}
+
+app.get("/api/magnet", handleMagnetRequest);
+app.post("/api/magnet", handleMagnetRequest);
 
 // =============================
 // START SERVER
@@ -1459,8 +1763,8 @@ const server = app.listen(PORT, "0.0.0.0", () => {
     console.log(` Indexers: http://localhost:${PORT}/api/indexers`);
     console.log(` Favorites: ${FAVORITES_FILE}`);
     console.log(` History: ${HISTORY_FILE}`);
-    console.log(` Watch folder (.torrent): ${TORRENT_WATCH_DIR}`);
-    console.log(` TorrentMonitor: ${TM_URL ? "настроен" : "НЕ настроен (укажите TM_URL/TM_API_KEY)"}`);
+    console.log(` Watch folder (.torrent): ${getWatchDir()}`);
+    console.log(` TorrentMonitor: ${process.env.TM_URL ? "настроен" : "НЕ настроен (укажите TM_URL/TM_API_KEY)"}`);
 
     const interfaces = os.networkInterfaces();
 
@@ -1483,6 +1787,23 @@ const server = app.listen(PORT, "0.0.0.0", () => {
 
     // Call warmup after server starts
     warmupProwlarr();
+
+    // Start Telegram bot if enabled in .env
+    initTelegramBot({
+        executeSearch,
+        resolveUrlToMagnet,
+        fetchTorrentBuffer,
+        sanitizeFilename,
+        getWatchDir,
+        uniqueWatchPath,
+        getIndexersList,
+        getAvailableBackends,
+        updateEnvSettings,
+        readFavoritesFile,
+        writeFavoritesFile,
+        readHistoryFile,
+        writeHistoryFile
+    });
 
 });
 
