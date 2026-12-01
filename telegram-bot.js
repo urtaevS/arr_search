@@ -79,6 +79,60 @@ function clipUtf8(str, maxBytes) {
     return buf.subarray(0, maxBytes).toString("utf8").replace(/\uFFFD/g, "");
 }
 
+function compactMagnetForCopy(magnetUrl) {
+    const raw = String(magnetUrl || "").trim();
+    if (!raw || raw.length <= 256) return raw;
+
+    try {
+        const parsed = new URL(raw);
+        const xt = parsed.searchParams.get("xt");
+        if (!xt) return raw.slice(0, 256);
+
+        let result = `magnet:?xt=${xt}`;
+        const dn = parsed.searchParams.get("dn");
+        const trackers = parsed.searchParams.getAll("tr");
+
+        if (dn) {
+            const dnPart = `&dn=${encodeURIComponent(dn)}`;
+            if (result.length + dnPart.length <= 256) {
+                result += dnPart;
+            }
+        }
+
+        // Добавляем трекеры, которые помещаются в лимит Telegram CopyTextButton (256 символов)
+        const sortedTrackers = [...trackers].sort((a, b) => a.length - b.length);
+        for (const tr of sortedTrackers) {
+            const trPart = `&tr=${encodeURIComponent(tr)}`;
+            if (result.length + trPart.length <= 256) {
+                result += trPart;
+            }
+        }
+
+        return result;
+    } catch (_) {
+        return raw.slice(0, 256);
+    }
+}
+
+async function resolveItemMagnet(item, timeoutMs = 4000) {
+    if (!item) return "";
+    if (item.magnet && /^magnet:/i.test(item.magnet)) return item.magnet;
+    if (!item.torrent) return "";
+
+    try {
+        const res = await Promise.race([
+            deps.resolveUrlToMagnet(item.torrent, item.title),
+            new Promise(resolve => setTimeout(() => resolve(null), timeoutMs))
+        ]);
+        if (res && res.resolved && /^magnet:/i.test(res.magnet)) {
+            item.magnet = res.magnet;
+            return res.magnet;
+        }
+    } catch (_) {}
+
+    return "";
+}
+
 function fixKeyboardLayout(text) {
     const en = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`";
     const ru = "йцукенгшщзхъфывапролджэячсмитьбюё";
@@ -295,8 +349,10 @@ function buildItemView(item, index, page, favList = [], source = "search") {
     const prefix = source === "fav" ? "f" : "";
 
     const row1 = [];
-    if (item.magnet || item.torrent) {
-        row1.push({ text: "🧲 Magnet", callback_data: `${prefix}mag:${index}` });
+    if (item.magnet && /^magnet:/i.test(item.magnet)) {
+        row1.push({ text: "🧲 Magnet", copy_text: { text: compactMagnetForCopy(item.magnet) } });
+    } else if (item.torrent) {
+        row1.push({ text: "🧲 Magnet", callback_data: `${prefix}mag:${index}:${page}` });
     }
     if (item.torrent) {
         row1.push({ text: "⬇️ .torrent", callback_data: `${prefix}dl:${index}` });
@@ -859,6 +915,7 @@ async function handleCallback(token, cb) {
         const item = favList[index];
         if (!item) return answer("Элемент не найден", true);
         await answer();
+        await resolveItemMagnet(item, 4000);
         await editView(buildItemView(item, index, page, favList, "fav"));
         return;
     }
@@ -877,7 +934,24 @@ async function handleCallback(token, cb) {
         return;
     }
 
-    if (data.startsWith("fmag:") || data.startsWith("fdl:") || data.startsWith("fsave:")) {
+    if (data.startsWith("fmag:")) {
+        const [, idxStr, pageStr] = data.split(":");
+        const index = parseInt(idxStr, 10);
+        const page = parseInt(pageStr, 10) || 0;
+        const favList = await deps.readFavoritesFile();
+        const item = favList[index];
+        if (!item) return answer("Элемент не найден", true);
+        const magnet = await resolveItemMagnet(item, 15000);
+        if (!magnet) {
+            await answer("❌ Не удалось получить magnet-ссылку", true);
+            return;
+        }
+        await answer("Готово — нажмите 🧲 Magnet ещё раз для копирования", false);
+        await editView(buildItemView(item, index, page, favList, "fav"));
+        return;
+    }
+
+    if (data.startsWith("fdl:") || data.startsWith("fsave:")) {
         const [act, idxStr] = data.split(":");
         const index = parseInt(idxStr, 10);
         const favList = await deps.readFavoritesFile();
@@ -996,6 +1070,7 @@ async function handleCallback(token, cb) {
         if (!item) return answer("Раздача не найдена", true);
         const favList = await deps.readFavoritesFile();
         await answer();
+        await resolveItemMagnet(item, 4000);
         await editView(buildItemView(item, index, page, favList, "search"));
         return;
     }
@@ -1021,7 +1096,23 @@ async function handleCallback(token, cb) {
         return;
     }
 
-    if (action === "mag" || action === "dl" || action === "save") {
+    if (action === "mag") {
+        const index = parseInt(arg1, 10);
+        const page = parseInt(arg2, 10) || 0;
+        const item = session.results[index];
+        if (!item) return answer("Раздача не найдена", true);
+        const magnet = await resolveItemMagnet(item, 15000);
+        if (!magnet) {
+            await answer("❌ Не удалось получить magnet-ссылку", true);
+            return;
+        }
+        const favList = await deps.readFavoritesFile();
+        await answer("Готово — нажмите 🧲 Magnet ещё раз для копирования", false);
+        await editView(buildItemView(item, index, page, favList, "search"));
+        return;
+    }
+
+    if (action === "dl" || action === "save") {
         const index = parseInt(arg1, 10);
         const item = session.results[index];
         if (!item) return answer("Раздача не найдена", true);
