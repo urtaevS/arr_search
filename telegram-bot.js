@@ -887,7 +887,11 @@ async function handleCallback(token, cb) {
         const entry = list[idx];
         if (!entry || !entry.query) return answer("Запрос не найден", true);
         await answer(`Ищу: ${entry.query}`);
-        await runSearchAndSend(token, chatId, entry.query, null, messageId);
+        await tgCall(token, "deleteMessage", {
+            chat_id: chatId,
+            message_id: messageId
+        }).catch(() => {});
+        await runSearchAndSend(token, chatId, entry.query);
         return;
     }
 
