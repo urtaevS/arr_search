@@ -3084,7 +3084,6 @@ ${this.escapeHtml(message) || "Не удалось получить резуль
                 const tgUsers = data.settings.TG_ALLOWED_USERS?.value || "";
                 const tgBackend = data.settings.TG_BACKEND?.value || this.getAvailableSources()[0] || "prowlarr";
                 const tgTrackers = data.settings.TG_TRACKERS?.value || "";
-                const flaresolverrUrl = data.settings.FLARESOLVERR_URL?.value || "";
 
                 const tgIconHtml = `<svg class="env-group-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>`;
 
@@ -3115,10 +3114,6 @@ ${this.escapeHtml(message) || "Не удалось получить резуль
                         <div id="tgTrackersBox" class="tg-trackers-box">
                             <span class="tg-trackers-loading">Загрузка трекеров...</span>
                         </div>
-                    </div>
-                    <div class="env-field">
-                        <span class="env-hint">FlareSolverr / Byparr URL (для описаний за Cloudflare)</span>
-                        <input class="env-input" id="env_FLARESOLVERR_URL" type="text" value="${this.escapeHtml(flaresolverrUrl)}" data-key="FLARESOLVERR_URL" placeholder="http://localhost:8191" title="FLARESOLVERR_URL" aria-label="FLARESOLVERR_URL" autocomplete="off">
                     </div>
                 </div>`;
             }
