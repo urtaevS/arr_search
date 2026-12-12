@@ -1,6 +1,7 @@
 import axios from "axios";
 import path from "path";
 import { promises as fsp } from "fs";
+import { fetchTrackerDescription } from "./description-fetcher.js";
 
 const SESSION_TTL_MS = 30 * 60 * 1000;
 
@@ -363,6 +364,7 @@ function buildItemView(item, index, page, favList = [], source = "search") {
         row2.push({ text: "💾 В папку", callback_data: `${prefix}save:${index}` });
     }
     if (item.details && /^https?:\/\//i.test(item.details)) {
+        row2.push({ text: "📝 Описание", callback_data: `${prefix}desc:${index}:${page}` });
         row2.push({ text: "🌐 На трекер", url: item.details });
     }
 
@@ -389,6 +391,33 @@ function buildItemView(item, index, page, favList = [], source = "search") {
     return {
         text: lines.join("\n"),
         reply_markup: { inline_keyboard: keyboard }
+    };
+}
+
+function buildItemDescriptionView(item, index, page, source, descResult) {
+    const prefix = source === "fav" ? "f" : "";
+    const title = escapeHtml(item.title || "Без названия");
+    const lines = [`<b>${title}</b>`, ""];
+
+    if (!descResult.ok) {
+        lines.push(`⚠️ ${escapeHtml(descResult.error || "Не удалось загрузить описание.")}`);
+    } else {
+        const maxLen = 2200;
+        let text = descResult.description;
+        if (text.length > maxLen) {
+            text = text.slice(0, maxLen).trimEnd() + "…";
+        }
+        lines.push(escapeHtml(text));
+    }
+
+    const row = [{ text: "◀️ Назад к карточке", callback_data: `${prefix}deschide:${index}:${page}` }];
+    if (item.details && /^https?:\/\//i.test(item.details)) {
+        row.push({ text: "🌐 На трекер", url: item.details });
+    }
+
+    return {
+        text: lines.join("\n"),
+        reply_markup: { inline_keyboard: [row] }
     };
 }
 
@@ -962,6 +991,34 @@ async function handleCallback(token, cb) {
         const item = favList[index];
         if (!item) return answer("Элемент не найден", true);
         await handleItemAction(token, chatId, act.slice(1), item, answer);
+        return;
+    }
+
+    if (data.startsWith("fdesc:") || data.startsWith("desc:")) {
+        const isFav = data.startsWith("fdesc:");
+        const [, idxStr, pageStr] = data.split(":");
+        const index = parseInt(idxStr, 10);
+        const page = parseInt(pageStr, 10) || 0;
+        const item = isFav
+            ? (await deps.readFavoritesFile())[index]
+            : session?.results?.[index];
+        if (!item) return answer("Элемент не найден", true);
+        await answer("⏳ Загружаю описание...");
+        const descResult = await fetchTrackerDescription(item.details);
+        await editView(buildItemDescriptionView(item, index, page, isFav ? "fav" : "search", descResult));
+        return;
+    }
+
+    if (data.startsWith("fdeschide:") || data.startsWith("deschide:")) {
+        const isFav = data.startsWith("fdeschide:");
+        const [, idxStr, pageStr] = data.split(":");
+        const index = parseInt(idxStr, 10);
+        const page = parseInt(pageStr, 10) || 0;
+        const favList = await deps.readFavoritesFile();
+        const item = isFav ? favList[index] : session?.results?.[index];
+        if (!item) return answer("Элемент не найден", true);
+        await answer();
+        await editView(buildItemView(item, index, page, favList, isFav ? "fav" : "search"));
         return;
     }
 

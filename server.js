@@ -1377,7 +1377,8 @@ const ALLOWED_ENV_KEYS = new Set([
     "TG_BACKEND",
     "TG_TRACKERS",
     "TG_SORT",
-    "TG_PAGE_SIZE"
+    "TG_PAGE_SIZE",
+    "FLARESOLVERR_URL"
 ]);
 
 function isSensitiveEnvKey(key) {
