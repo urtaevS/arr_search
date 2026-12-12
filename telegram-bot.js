@@ -999,9 +999,10 @@ async function handleCallback(token, cb) {
         const [, idxStr, pageStr] = data.split(":");
         const index = parseInt(idxStr, 10);
         const page = parseInt(pageStr, 10) || 0;
+        const currentSession = isFav ? null : searchSessions.get(chatId);
         const item = isFav
             ? (await deps.readFavoritesFile())[index]
-            : session?.results?.[index];
+            : currentSession?.results?.[index];
         if (!item) return answer("Элемент не найден", true);
         await answer("⏳ Загружаю описание...");
         const descResult = await fetchTrackerDescription(item.details);
@@ -1015,7 +1016,8 @@ async function handleCallback(token, cb) {
         const index = parseInt(idxStr, 10);
         const page = parseInt(pageStr, 10) || 0;
         const favList = await deps.readFavoritesFile();
-        const item = isFav ? favList[index] : session?.results?.[index];
+        const currentSession = isFav ? null : searchSessions.get(chatId);
+        const item = isFav ? favList[index] : currentSession?.results?.[index];
         if (!item) return answer("Элемент не найден", true);
         await answer();
         await editView(buildItemView(item, index, page, favList, isFav ? "fav" : "search"));
